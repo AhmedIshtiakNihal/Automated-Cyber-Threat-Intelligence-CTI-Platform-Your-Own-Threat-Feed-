@@ -1,0 +1,451 @@
+version: '3.8'
+
+services:
+  #==================== DATABASES & INFRASTRUCTURE ====================
+
+  postgres_cti:
+    image: postgres:15-alpine
+    container_name: postgres_cti
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-cti_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - ./database/seed_data.sql:/docker-entrypoint-initdb.d/02-seed.sql
+      - ./database/seed_realistic_data.sql:/docker-entrypoint-initdb.d/03-realistic-data.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  opencti_db:
+    image: postgres:15-alpine
+    container_name: opencti_db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: opencti
+    volumes:
+      - opencti_db_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  mariadb_misp:
+    image: mariadb:10.6
+    container_name: mariadb_misp
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-misp_root}
+      MYSQL_DATABASE: misp
+      MYSQL_USER: ${MYSQL_USER:-misp}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-misp}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  elasticsearch_cti:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.10.0
+    container_name: elasticsearch_cti
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9201:9200"
+      - "9301:9300"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  redis_cti:
+    image: redis:7-alpine
+    container_name: redis_cti
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  rabbitmq_cti:
+    image: rabbitmq:3.12-management-alpine
+    container_name: rabbitmq_cti
+    environment:
+      - RABBITMQ_DEFAULT_USER=guest
+      - RABBITMQ_DEFAULT_PASS=guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== OPENCTI ====================
+
+  opencti:
+    image: opencti/platform:latest
+    container_name: opencti
+    depends_on:
+      - opencti_db
+      - elasticsearch_cti
+      - redis_cti
+      - rabbitmq_cti
+    environment:
+      - NODE_OPTIONS=--max-old-space-size=2048
+      - APP__PORT=4000
+      - MINIO__ACCESS_KEY=minioadmin
+      - MINIO__SECRET_KEY=minioadmin
+      - MINIO_BROWSER=true
+      - MINIO__ENDPOINT=minio
+      - MINIO__PORT=9000
+      - MINIO__SSL=false
+      - POSTGRES_ADMIN_PASSWORD=postgres
+      - POSTGRES_DB=opencti
+      - POSTGRES_HOST=opencti_db
+      - POSTGRES_HOSTNAME=opencti_db
+      - POSTGRES_PORT=5432
+      - POSTGRES_USERNAME=postgres
+      - REDIS__HOSTNAME=redis_cti
+      - REDIS__PORT=6379
+      - RABBITMQ__HOSTNAME=rabbitmq_cti
+      - RABBITMQ__USERNAME=guest
+      - RABBITMQ__PASSWORD=guest
+      - ELASTICSEARCH__URL=http://elasticsearch_cti:9200
+      - ELASTICSEARCH__SSL__REJECT_UNAUTHORIZED=false
+      - OPENCTI_ADMIN_EMAIL=admin@opencti.io
+      - OPENCTI_ADMIN_PASSWORD=admin
+      - OPENCTI_ADMIN_TOKEN=MyAdminToken
+      - OPENCTI_BASE_URL=http://localhost:4000
+      - OPENCTI_ENABLE_PLAYGROUND=false
+    volumes:
+      - opencti_data:/data
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== MISP ====================
+
+  misp_web:
+    image: coolacid/misp-docker:core-latest
+    container_name: misp_web
+    depends_on:
+      - mariadb_misp
+      - redis_cti
+    environment:
+      - MISP_MODULES_URL=http://misp_modules:6666
+      - MYSQL_HOST=mariadb_misp
+      - MYSQL_USER=${MYSQL_USER:-misp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-misp}
+      - MYSQL_DATABASE=misp
+      - POSTFIX_RELAY_HOST=
+      - POSTFIX_RELAY_PORT=25
+      - POSTFIX_RELAY_USERNAME=
+      - POSTFIX_RELAY_PASSWORD=
+    volumes:
+      - misp_data:/var/www/MISP
+    ports:
+      - "80:80"
+      - "443:443"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "-k", "https://localhost"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  misp_modules:
+    image: coolacid/misp-docker:modules-latest
+    container_name: misp_modules
+    depends_on:
+      - misp_web
+    environment:
+      - MISP_URL=http://misp_web
+      - MISP_KEY=1234
+    ports:
+      - "6666:6666"
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== MINIO (OpenCTI Object Storage) ====================
+
+  minio:
+    image: minio/minio:latest
+    container_name: minio_cti
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9002:9000"
+      - "9003:9001"
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== COLLECTION SERVICE ====================
+
+  collection_service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.collection
+    container_name: collection_service
+    depends_on:
+      postgres_cti:
+        condition: service_healthy
+      redis_cti:
+        condition: service_healthy
+    environment:
+      - POSTGRES_HOST=postgres_cti
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-cti_db}
+      - REDIS_HOST=redis_cti
+      - REDIS_PORT=6379
+      - LOG_LEVEL=INFO
+      - ALIENVAULT_OTX_API_KEY=${ALIENVAULT_OTX_API_KEY:-}
+      - ABUSEIPDB_API_KEY=${ABUSEIPDB_API_KEY:-}
+      - SHODAN_API_KEY=${SHODAN_API_KEY:-}
+    volumes:
+      - ./src:/app/src
+      - ./logs:/app/logs
+    networks:
+      - cti_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  #==================== ENRICHMENT SERVICE ====================
+
+  enrichment_service:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.enrichment
+    container_name: enrichment_service
+    depends_on:
+      postgres_cti:
+        condition: service_healthy
+      redis_cti:
+        condition: service_healthy
+    environment:
+      - POSTGRES_HOST=postgres_cti
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-cti_db}
+      - REDIS_HOST=redis_cti
+      - REDIS_PORT=6379
+      - LOG_LEVEL=INFO
+      - VIRUSTOTAL_API_KEY=${VIRUSTOTAL_API_KEY:-}
+      - IPINFO_API_KEY=${IPINFO_API_KEY:-}
+      - SECURITYTRAILS_API_KEY=${SECURITYTRAILS_API_KEY:-}
+    volumes:
+      - ./src:/app/src
+      - ./logs:/app/logs
+    networks:
+      - cti_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  #==================== OPENCTI CONNECTOR ====================
+
+  opencti_connector:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.enrichment
+    container_name: opencti_connector
+    depends_on:
+      - opencti
+      - postgres_cti
+    environment:
+      - OPENCTI_BASE_URL=http://opencti:4000
+      - OPENCTI_ADMIN_TOKEN=${OPENCTI_ADMIN_TOKEN:-MyAdminToken}
+      - POSTGRES_HOST=postgres_cti
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-cti_db}
+    volumes:
+      - ./src:/app/src
+      - ./logs:/app/logs
+    command: ["python", "-m", "src.opencti_connector.main"]
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== MISP CONNECTOR ====================
+
+  misp_connector:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.enrichment
+    container_name: misp_connector
+    depends_on:
+      - misp_web
+      - postgres_cti
+    environment:
+      - MISP_URL=http://misp_web
+      - MISP_API_KEY=${MISP_API_KEY:-}
+      - POSTGRES_HOST=postgres_cti
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-cti_db}
+    volumes:
+      - ./src:/app/src
+      - ./logs:/app/logs
+    command: ["python", "-m", "src.misp_connector.main"]
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== FLASK API SERVER ====================
+
+  api_server:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: api_server
+    depends_on:
+      postgres_cti:
+        condition: service_healthy
+      elasticsearch_cti:
+        condition: service_healthy
+    environment:
+      - FLASK_APP=src/api_server/main.py
+      - FLASK_ENV=${FLASK_ENV:-production}
+      - SECRET_KEY=${SECRET_KEY:-dev-key-change-in-prod}
+      - POSTGRES_HOST=postgres_cti
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-cti_db}
+      - ELASTICSEARCH_HOST=elasticsearch_cti:9200
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./src:/app/src
+      - ./logs:/app/logs
+    ports:
+      - "5000:5000"
+    networks:
+      - cti_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  #==================== PROMETHEUS MONITORING ====================
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus_cti
+    volumes:
+      - ./monitoring/prometheus_config.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    ports:
+      - "9090:9090"
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+  #==================== GRAFANA MONITORING ====================
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana_cti
+    depends_on:
+      - prometheus
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_INSTALL_PLUGINS=grafana-clock-panel,grafana-simple-json-datasource
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana_dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana_datasources.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - cti_network
+    restart: unless-stopped
+
+networks:
+  cti_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  opencti_db_data:
+  elasticsearch_data:
+  redis_data:
+  opencti_data:
+  misp_data:
+  mariadb_data:
+  prometheus_data:
+  grafana_data:
+  minio_data:
+  rabbitmq_data:

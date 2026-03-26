@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: 'cti_collection'
+    static_configs:
+      - targets: ['collection_service:8000']
+
+  - job_name: 'cti_enrichment'
+    static_configs:
+      - targets: ['enrichment_service:8000']
+
+  - job_name: 'cti_api'
+    static_configs:
+      - targets: ['api_server:5000']
